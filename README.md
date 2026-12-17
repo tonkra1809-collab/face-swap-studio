@@ -4,6 +4,7 @@ A private, 100% client-side AI face swap web application that runs directly in y
 
 ## Features
 
+- **Real-Time Live Webcam Mode**: Swap a source face onto your live webcam feed in real time using MediaPipe `VIDEO` mode, reusable offscreen canvases, and bounding-box color matching.
 - **468-Point Face Mesh Warping**: Uses MediaPipe Face Landmarker + Bowyer-Watson Delaunay triangulation for accurate expression and pose alignment.
 - **Skin-Tone & Lighting Matching**: Automatically adapts color distribution (mean & standard deviation) from the source face to match the target photo.
 - **Soft Feathered Blending**: Adjustable edge feathering, color match strength, and face scale sliders with live updates.

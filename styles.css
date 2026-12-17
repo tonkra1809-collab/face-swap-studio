@@ -288,6 +288,69 @@ body {
   font-size: 0.82rem;
 }
 
+.target-source-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 4px;
+  background: rgba(9, 11, 18, 0.7);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  margin-bottom: 12px;
+}
+
+.target-tab {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  padding: 7px 10px;
+  border-radius: 7px;
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.target-tab.active {
+  background: rgba(124, 92, 255, 0.24);
+  color: #fff;
+}
+
+.webcam-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.webcam-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.btn-primary.recording {
+  background: linear-gradient(135deg, #ef4444, #dc2626);
+  box-shadow: 0 10px 24px rgba(239, 68, 68, 0.28);
+}
+
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  cursor: pointer;
+  user-select: none;
+}
+
+.checkbox-row input[type="checkbox"] {
+  accent-color: var(--primary);
+  width: 15px;
+  height: 15px;
+  cursor: pointer;
+}
+
 /* Sliders & Buttons */
 .slider-group {
   margin-bottom: 14px;

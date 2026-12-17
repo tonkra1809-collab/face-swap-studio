@@ -18,6 +18,9 @@ const sourcePreview = document.getElementById("sourcePreview");
 const sourcePlaceholder = document.getElementById("sourcePlaceholder");
 const sourceFaceBadge = document.getElementById("sourceFaceBadge");
 
+const targetTabs = document.querySelectorAll(".target-tab");
+const targetPhotoPanel = document.getElementById("targetPhotoPanel");
+const targetWebcamPanel = document.getElementById("targetWebcamPanel");
 const targetDropzone = document.getElementById("targetDropzone");
 const targetInput = document.getElementById("targetInput");
 const targetPreview = document.getElementById("targetPreview");
@@ -25,6 +28,10 @@ const targetPlaceholder = document.getElementById("targetPlaceholder");
 const targetFaceBadge = document.getElementById("targetFaceBadge");
 const targetFaceSelector = document.getElementById("targetFaceSelector");
 const targetFaceIndexSelect = document.getElementById("targetFaceIndex");
+
+const webcamVideo = document.getElementById("webcamVideo");
+const webcamToggleBtn = document.getElementById("webcamToggleBtn");
+const mirrorWebcam = document.getElementById("mirrorWebcam");
 
 const swapInputsBtn = document.getElementById("swapInputsBtn");
 const colorMatchSlider = document.getElementById("colorMatchSlider");
@@ -47,11 +54,40 @@ const afterLayer = document.getElementById("afterLayer");
 const splitDivider = document.getElementById("splitDivider");
 const stageMessage = document.getElementById("stageMessage");
 
+// Reusable Offscreen Canvases (avoids per-frame allocations during real-time webcam)
+const scratch = {
+  warped: createCanvas(),
+  coreMask: createCanvas(),
+  featherMask: createCanvas(),
+  videoFrame: createCanvas()
+};
+
+function createCanvas() {
+  return document.createElement("canvas");
+}
+
+function ensureCanvasSize(canvas, w, h) {
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+}
+
 // Application State
 const state = {
+  vision: null,
   landmarker: null,
+  videoLandmarker: null,
   source: { canvas: null, dataUrl: null, faces: [] },
   target: { canvas: null, dataUrl: null, faces: [] },
+  targetMode: "photo", // "photo" | "webcam"
+  webcamStream: null,
+  webcamRunning: false,
+  webcamRafId: null,
+  lastVideoTime: -1,
+  fpsFrames: 0,
+  fpsLastTs: 0,
+  currentFps: 0,
   selectedTargetFace: 0,
   hasResult: false,
   viewMode: "result",
@@ -63,8 +99,8 @@ const state = {
 async function initLandmarker() {
   try {
     setModelStatus("loading", "Loading AI model…");
-    const vision = await FilesetResolver.forVisionTasks(WASM_URL);
-    state.landmarker = await FaceLandmarker.createFromOptions(vision, {
+    state.vision = await FilesetResolver.forVisionTasks(WASM_URL);
+    state.landmarker = await FaceLandmarker.createFromOptions(state.vision, {
       baseOptions: {
         modelAssetPath: MODEL_URL,
         delegate: "GPU"
@@ -75,9 +111,8 @@ async function initLandmarker() {
       outputFacialTransformationMatrixes: false
     });
     setModelStatus("ready", "AI Model Ready");
-    stageMessage.textContent = "Model loaded. Upload two photos to begin.";
+    stageMessage.textContent = "Model loaded. Upload two photos or start Live Webcam.";
 
-    // Re-detect if user already uploaded images before model finished loading
     if (state.source.canvas) detectAndUpdate("source");
     if (state.target.canvas) detectAndUpdate("target");
   } catch (err) {
@@ -85,6 +120,24 @@ async function initLandmarker() {
     setModelStatus("error", "Model failed to load");
     stageMessage.textContent = "Could not load MediaPipe model. Check your internet connection.";
   }
+}
+
+async function ensureVideoLandmarker() {
+  if (state.videoLandmarker) return state.videoLandmarker;
+  if (!state.vision) {
+    state.vision = await FilesetResolver.forVisionTasks(WASM_URL);
+  }
+  state.videoLandmarker = await FaceLandmarker.createFromOptions(state.vision, {
+    baseOptions: {
+      modelAssetPath: MODEL_URL,
+      delegate: "GPU"
+    },
+    runningMode: "VIDEO",
+    numFaces: 1,
+    outputFaceBlendshapes: false,
+    outputFacialTransformationMatrixes: false
+  });
+  return state.videoLandmarker;
 }
 
 function setModelStatus(mode, text) {
@@ -117,7 +170,7 @@ function imageToScaledCanvas(img) {
   w = Math.round(w * scale);
   h = Math.round(h * scale);
 
-  const canvas = document.createElement("canvas");
+  const canvas = createCanvas();
   canvas.width = w;
   canvas.height = h;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
@@ -146,6 +199,13 @@ async function handleImageUpload(role, file) {
   }
 }
 
+function extractFacePoints(landmarks, width, height) {
+  return landmarks.slice(0, MESH_POINT_COUNT).map((pt) => ({
+    x: pt.x * width,
+    y: pt.y * height
+  }));
+}
+
 function detectAndUpdate(role) {
   const slot = state[role];
   const badge = role === "source" ? sourceFaceBadge : targetFaceBadge;
@@ -165,11 +225,8 @@ function detectAndUpdate(role) {
   }
 
   const result = state.landmarker.detect(slot.canvas);
-  slot.faces = (result.faceLandmarks || []).map((landmarks) =>
-    landmarks.slice(0, MESH_POINT_COUNT).map((pt) => ({
-      x: pt.x * slot.canvas.width,
-      y: pt.y * slot.canvas.height
-    }))
+  slot.faces = (result.faceLandmarks || []).map((lm) =>
+    extractFacePoints(lm, slot.canvas.width, slot.canvas.height)
   );
 
   badge.hidden = false;
@@ -187,8 +244,7 @@ function detectAndUpdate(role) {
 
   updateSwapButton();
 
-  // Auto-swap if both images have faces
-  if (state.source.faces.length > 0 && state.target.faces.length > 0) {
+  if (state.targetMode === "photo" && state.source.faces.length > 0 && state.target.faces.length > 0) {
     runFaceSwap();
   }
 }
@@ -213,12 +269,16 @@ function updateTargetFaceSelector() {
 }
 
 function updateSwapButton() {
-  const ready =
-    Boolean(state.landmarker) &&
-    state.source.faces.length > 0 &&
-    state.target.faces.length > 0;
-  swapBtn.disabled = !ready;
-  resetBtn.disabled = !state.source.canvas && !state.target.canvas;
+  if (state.targetMode === "webcam") {
+    swapBtn.disabled = true;
+  } else {
+    swapBtn.disabled = !(
+      Boolean(state.landmarker) &&
+      state.source.faces.length > 0 &&
+      state.target.faces.length > 0
+    );
+  }
+  resetBtn.disabled = !state.source.canvas && !state.target.canvas && !state.webcamRunning;
 }
 
 // Geometry: Monotone Chain 2D Convex Hull
@@ -379,7 +439,7 @@ function computeAffineMatrix(srcTri, dstTri) {
   return [a, b, c, d, e, f];
 }
 
-function expandTriangle(tri, px = 0.65) {
+function expandTriangle(tri, px = 0.7) {
   const cx = (tri[0].x + tri[1].x + tri[2].x) / 3;
   const cy = (tri[0].y + tri[1].y + tri[2].y) / 3;
   return tri.map((p) => {
@@ -390,7 +450,7 @@ function expandTriangle(tri, px = 0.65) {
   });
 }
 
-function insetPolygon(poly, ratio = 0.04) {
+function insetPolygon(poly, ratio = 0.045) {
   const cx = poly.reduce((sum, p) => sum + p.x, 0) / poly.length;
   const cy = poly.reduce((sum, p) => sum + p.y, 0) / poly.length;
   return poly.map((p) => ({
@@ -409,18 +469,33 @@ function applyScaleToLandmarks(points, scaleFactor) {
   }));
 }
 
-function matchSkinTone(warpedCanvas, targetCanvas, coreMaskCanvas, strength) {
+function computeBoundingBox(points, maxW, maxH, pad = 2) {
+  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+  for (const p of points) {
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const x = Math.max(0, Math.floor(minX - pad));
+  const y = Math.max(0, Math.floor(minY - pad));
+  const right = Math.min(maxW, Math.ceil(maxX + pad));
+  const bottom = Math.min(maxH, Math.ceil(maxY + pad));
+  return { x, y, w: Math.max(1, right - x), h: Math.max(1, bottom - y) };
+}
+
+// Fast Skin-Tone Matching (operates only on the face bounding box)
+function matchSkinTone(warpedCanvas, targetCanvas, coreMaskCanvas, bbox, strength) {
   if (strength <= 0) return;
 
-  const w = warpedCanvas.width;
-  const h = warpedCanvas.height;
+  const { x, y, w, h } = bbox;
   const wCtx = warpedCanvas.getContext("2d", { willReadFrequently: true });
   const tCtx = targetCanvas.getContext("2d", { willReadFrequently: true });
   const mCtx = coreMaskCanvas.getContext("2d", { willReadFrequently: true });
 
-  const wImg = wCtx.getImageData(0, 0, w, h);
-  const tImg = tCtx.getImageData(0, 0, w, h);
-  const mImg = mCtx.getImageData(0, 0, w, h);
+  const wImg = wCtx.getImageData(x, y, w, h);
+  const tImg = tCtx.getImageData(x, y, w, h);
+  const mImg = mCtx.getImageData(x, y, w, h);
 
   const wd = wImg.data;
   const td = tImg.data;
@@ -476,39 +551,24 @@ function matchSkinTone(warpedCanvas, targetCanvas, coreMaskCanvas, strength) {
     }
   }
 
-  wCtx.putImageData(wImg, 0, 0);
+  wCtx.putImageData(wImg, x, y);
 }
 
-// Core Face Swap Pipeline
-function runFaceSwap() {
-  if (
-    !state.source.canvas ||
-    !state.target.canvas ||
-    state.source.faces.length === 0 ||
-    state.target.faces.length === 0
-  ) {
-    return;
-  }
-
-  const t0 = performance.now();
-  const srcCanvas = state.source.canvas;
-  const tgtCanvas = state.target.canvas;
+// Shared Face Swap Renderer (used by both Photo Mode and Live Webcam Mode)
+function renderFaceSwapFrame(srcCanvas, srcPts, tgtCanvas, rawTgtPts) {
   const w = tgtCanvas.width;
   const h = tgtCanvas.height;
 
-  const srcPts = state.source.faces[0];
-  const rawTgtPts = state.target.faces[state.selectedTargetFace] || state.target.faces[0];
   const scaleFactor = Number(scaleSlider.value) / 100;
   const tgtPts = applyScaleToLandmarks(rawTgtPts, scaleFactor);
-
-  // 1. Triangulate target landmarks
   const triangles = triangulateDelaunay(tgtPts);
 
-  // 2. Warp source triangles onto offscreen warpedCanvas
-  const warpedCanvas = document.createElement("canvas");
-  warpedCanvas.width = w;
-  warpedCanvas.height = h;
-  const wCtx = warpedCanvas.getContext("2d", { willReadFrequently: true });
+  // 1. Warp source triangles onto reusable warpedCanvas
+  ensureCanvasSize(scratch.warped, w, h);
+  const wCtx = scratch.warped.getContext("2d", { willReadFrequently: true });
+  wCtx.setTransform(1, 0, 0, 1, 0, 0);
+  wCtx.globalCompositeOperation = "source-over";
+  wCtx.clearRect(0, 0, w, h);
 
   for (const [i, j, k] of triangles) {
     const srcTri = [srcPts[i], srcPts[j], srcPts[k]];
@@ -530,13 +590,13 @@ function runFaceSwap() {
     wCtx.restore();
   }
 
-  // 3. Build core & feathered face masks from inset convex hull
+  // 2. Build core & feathered masks
   const hull = insetPolygon(computeConvexHull(tgtPts), 0.045);
+  const bbox = computeBoundingBox(hull, w, h, 4);
 
-  const coreMaskCanvas = document.createElement("canvas");
-  coreMaskCanvas.width = w;
-  coreMaskCanvas.height = h;
-  const cmCtx = coreMaskCanvas.getContext("2d", { willReadFrequently: true });
+  ensureCanvasSize(scratch.coreMask, w, h);
+  const cmCtx = scratch.coreMask.getContext("2d", { willReadFrequently: true });
+  cmCtx.clearRect(0, 0, w, h);
   cmCtx.fillStyle = "#ffffff";
   cmCtx.beginPath();
   hull.forEach((p, idx) => (idx === 0 ? cmCtx.moveTo(p.x, p.y) : cmCtx.lineTo(p.x, p.y)));
@@ -544,43 +604,215 @@ function runFaceSwap() {
   cmCtx.fill();
 
   const featherPx = Number(featherSlider.value);
-  const featherMaskCanvas = document.createElement("canvas");
-  featherMaskCanvas.width = w;
-  featherMaskCanvas.height = h;
-  const fmCtx = featherMaskCanvas.getContext("2d");
+  ensureCanvasSize(scratch.featherMask, w, h);
+  const fmCtx = scratch.featherMask.getContext("2d");
+  fmCtx.clearRect(0, 0, w, h);
   fmCtx.filter = `blur(${featherPx}px)`;
-  fmCtx.drawImage(coreMaskCanvas, 0, 0);
+  fmCtx.drawImage(scratch.coreMask, 0, 0);
   fmCtx.filter = "none";
 
-  // 4. Match skin tone and lighting
+  // 3. Match skin tone & lighting inside face bounding box
   const colorStrength = Number(colorMatchSlider.value) / 100;
-  matchSkinTone(warpedCanvas, tgtCanvas, coreMaskCanvas, colorStrength);
+  matchSkinTone(scratch.warped, tgtCanvas, scratch.coreMask, bbox, colorStrength);
 
-  // 5. Mask warped face with feathered alpha
+  // 4. Apply feathered alpha mask
   wCtx.globalCompositeOperation = "destination-in";
-  wCtx.drawImage(featherMaskCanvas, 0, 0);
+  wCtx.drawImage(scratch.featherMask, 0, 0);
   wCtx.globalCompositeOperation = "source-over";
 
-  // 6. Render Before & Result canvases
-  beforeCanvas.width = w;
-  beforeCanvas.height = h;
+  // 5. Render Before & Result canvases
+  ensureCanvasSize(beforeCanvas, w, h);
   beforeCanvas.getContext("2d").drawImage(tgtCanvas, 0, 0);
 
-  resultCanvas.width = w;
-  resultCanvas.height = h;
+  ensureCanvasSize(resultCanvas, w, h);
   const rCtx = resultCanvas.getContext("2d");
   rCtx.drawImage(tgtCanvas, 0, 0);
-  rCtx.drawImage(warpedCanvas, 0, 0);
+  rCtx.drawImage(scratch.warped, 0, 0);
 
   state.hasResult = true;
   stageEmpty.hidden = true;
   compareContainer.hidden = false;
   downloadBtn.disabled = false;
   updateCompareView();
+}
+
+// Photo Mode Face Swap
+function runFaceSwap() {
+  if (
+    !state.source.canvas ||
+    !state.target.canvas ||
+    state.source.faces.length === 0 ||
+    state.target.faces.length === 0
+  ) {
+    return;
+  }
+
+  const t0 = performance.now();
+  const rawTgtPts = state.target.faces[state.selectedTargetFace] || state.target.faces[0];
+  renderFaceSwapFrame(state.source.canvas, state.source.faces[0], state.target.canvas, rawTgtPts);
 
   const elapsed = Math.round(performance.now() - t0);
-  stageMessage.textContent = `Swap complete in ${elapsed} ms (${w}×${h})`;
+  stageMessage.textContent = `Swap complete in ${elapsed} ms (${resultCanvas.width}×${resultCanvas.height})`;
 }
+
+// Real-Time Webcam Mode
+async function startWebcam() {
+  if (state.webcamRunning) return;
+
+  try {
+    webcamToggleBtn.disabled = true;
+    stageMessage.textContent = "Starting camera and video AI model…";
+
+    const [stream, videoLandmarker] = await Promise.all([
+      navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+        audio: false
+      }),
+      ensureVideoLandmarker()
+    ]);
+
+    state.webcamStream = stream;
+    state.videoLandmarker = videoLandmarker;
+    webcamVideo.srcObject = stream;
+    await webcamVideo.play();
+
+    state.webcamRunning = true;
+    state.lastVideoTime = -1;
+    state.fpsFrames = 0;
+    state.fpsLastTs = performance.now();
+    state.currentFps = 0;
+
+    webcamToggleBtn.classList.add("recording");
+    webcamToggleBtn.querySelector("span").textContent = "Stop Live Camera";
+    webcamToggleBtn.disabled = false;
+    updateSwapButton();
+
+    webcamLoop();
+  } catch (err) {
+    console.error("Webcam error:", err);
+    webcamToggleBtn.disabled = false;
+    stageMessage.textContent = `Camera error: ${err.message || "Permission denied or no camera found."}`;
+  }
+}
+
+function stopWebcam() {
+  state.webcamRunning = false;
+  if (state.webcamRafId) {
+    cancelAnimationFrame(state.webcamRafId);
+    state.webcamRafId = null;
+  }
+  if (state.webcamStream) {
+    state.webcamStream.getTracks().forEach((t) => t.stop());
+    state.webcamStream = null;
+  }
+  webcamVideo.srcObject = null;
+
+  webcamToggleBtn.classList.remove("recording");
+  webcamToggleBtn.querySelector("span").textContent = "Start Live Camera";
+  targetFaceBadge.hidden = true;
+  updateSwapButton();
+}
+
+function webcamLoop() {
+  if (!state.webcamRunning) return;
+
+  const vw = webcamVideo.videoWidth;
+  const vh = webcamVideo.videoHeight;
+
+  if (vw > 0 && vh > 0 && webcamVideo.currentTime !== state.lastVideoTime) {
+    state.lastVideoTime = webcamVideo.currentTime;
+
+    // Draw current video frame (mirrored if checked)
+    ensureCanvasSize(scratch.videoFrame, vw, vh);
+    const vfCtx = scratch.videoFrame.getContext("2d", { willReadFrequently: true });
+    vfCtx.save();
+    if (mirrorWebcam.checked) {
+      vfCtx.translate(vw, 0);
+      vfCtx.scale(-1, 1);
+    }
+    vfCtx.drawImage(webcamVideo, 0, 0, vw, vh);
+    vfCtx.restore();
+
+    const now = performance.now();
+    const detection = state.videoLandmarker.detectForVideo(scratch.videoFrame, now);
+    const faces = detection.faceLandmarks || [];
+
+    targetFaceBadge.hidden = false;
+    if (faces.length === 0) {
+      targetFaceBadge.textContent = "No face";
+      targetFaceBadge.classList.add("no-face");
+    } else {
+      targetFaceBadge.textContent = `${faces.length} live`;
+      targetFaceBadge.classList.remove("no-face");
+    }
+
+    if (faces.length > 0 && state.source.canvas && state.source.faces.length > 0) {
+      const tgtPts = extractFacePoints(faces[0], vw, vh);
+      renderFaceSwapFrame(state.source.canvas, state.source.faces[0], scratch.videoFrame, tgtPts);
+    } else {
+      // Show raw live feed when waiting for source face or no face detected
+      ensureCanvasSize(beforeCanvas, vw, vh);
+      beforeCanvas.getContext("2d").drawImage(scratch.videoFrame, 0, 0);
+      ensureCanvasSize(resultCanvas, vw, vh);
+      resultCanvas.getContext("2d").drawImage(scratch.videoFrame, 0, 0);
+      state.hasResult = true;
+      stageEmpty.hidden = true;
+      compareContainer.hidden = false;
+      downloadBtn.disabled = false;
+      updateCompareView();
+    }
+
+    // Update FPS counter every 500ms
+    state.fpsFrames++;
+    if (now - state.fpsLastTs >= 500) {
+      state.currentFps = Math.round((state.fpsFrames * 1000) / (now - state.fpsLastTs));
+      state.fpsFrames = 0;
+      state.fpsLastTs = now;
+      const hint = state.source.faces.length === 0 ? " • Upload a Source Face to swap" : "";
+      stageMessage.textContent = `Live • ${state.currentFps} FPS (${vw}×${vh})${hint}`;
+    }
+  }
+
+  state.webcamRafId = requestAnimationFrame(webcamLoop);
+}
+
+// Target Mode Tabs (Photo vs Live Webcam)
+targetTabs.forEach((tab) => {
+  tab.addEventListener("click", () => {
+    const mode = tab.dataset.targetMode;
+    if (mode === state.targetMode) return;
+
+    targetTabs.forEach((t) => {
+      t.classList.remove("active");
+      t.setAttribute("aria-selected", "false");
+    });
+    tab.classList.add("active");
+    tab.setAttribute("aria-selected", "true");
+
+    state.targetMode = mode;
+    if (mode === "webcam") {
+      targetPhotoPanel.hidden = true;
+      targetWebcamPanel.hidden = false;
+      stageMessage.textContent = "Click 'Start Live Camera' for real-time face swapping.";
+    } else {
+      stopWebcam();
+      targetWebcamPanel.hidden = true;
+      targetPhotoPanel.hidden = false;
+      detectAndUpdate("target");
+      stageMessage.textContent = "Photo mode active.";
+    }
+    updateSwapButton();
+  });
+});
+
+webcamToggleBtn.addEventListener("click", () => {
+  if (state.webcamRunning) {
+    stopWebcam();
+    stageMessage.textContent = "Camera stopped.";
+  } else {
+    startWebcam();
+  }
+});
 
 // View Modes & Split Slider
 function updateCompareView() {
@@ -685,7 +917,12 @@ window.addEventListener("paste", (e) => {
     if (item.type.startsWith("image/")) {
       const file = item.getAsFile();
       if (file) {
-        const role = state.source.canvas && !state.target.canvas ? "target" : state.activeDropTarget;
+        const role =
+          state.targetMode === "webcam"
+            ? "source"
+            : state.source.canvas && !state.target.canvas
+              ? "target"
+              : state.activeDropTarget;
         handleImageUpload(role, file);
         break;
       }
@@ -730,7 +967,7 @@ targetFaceIndexSelect.addEventListener("change", (e) => {
 function wireSlider(slider, labelEl, suffix) {
   slider.addEventListener("input", () => {
     labelEl.textContent = `${slider.value}${suffix}`;
-    if (state.hasResult) runFaceSwap();
+    if (state.hasResult && state.targetMode === "photo") runFaceSwap();
   });
 }
 
@@ -749,6 +986,7 @@ downloadBtn.addEventListener("click", () => {
 });
 
 resetBtn.addEventListener("click", () => {
+  stopWebcam();
   state.source = { canvas: null, dataUrl: null, faces: [] };
   state.target = { canvas: null, dataUrl: null, faces: [] };
   state.selectedTargetFace = 0;
@@ -767,7 +1005,7 @@ resetBtn.addEventListener("click", () => {
   stageEmpty.hidden = false;
   downloadBtn.disabled = true;
   updateSwapButton();
-  stageMessage.textContent = "Cleared. Upload two photos to begin.";
+  stageMessage.textContent = "Cleared. Upload two photos or start Live Webcam.";
 });
 
 initLandmarker();
