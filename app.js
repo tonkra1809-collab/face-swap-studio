@@ -134,7 +134,7 @@ async function ensureVideoLandmarker() {
       delegate: "GPU"
     },
     runningMode: "VIDEO",
-    numFaces: 1,
+    numFaces: 5,
     outputFaceBlendshapes: false,
     outputFacialTransformationMatrixes: false
   });
@@ -259,13 +259,18 @@ function updateTargetFaceSelector() {
   }
 
   targetFaceIndexSelect.innerHTML = "";
+  const allOpt = document.createElement("option");
+  allOpt.value = "all";
+  allOpt.textContent = `All Faces (${count})`;
+  targetFaceIndexSelect.appendChild(allOpt);
+
   for (let i = 0; i < count; i++) {
     const opt = document.createElement("option");
     opt.value = String(i);
     opt.textContent = `Face #${i + 1}`;
     targetFaceIndexSelect.appendChild(opt);
   }
-  state.selectedTargetFace = 0;
+  state.selectedTargetFace = "all";
   targetFaceSelector.hidden = false;
 }
 
@@ -555,80 +560,84 @@ function matchSkinTone(warpedCanvas, targetCanvas, coreMaskCanvas, bbox, strengt
   wCtx.putImageData(wImg, x, y);
 }
 
-// Shared Face Swap Renderer (used by both Photo Mode and Live Webcam Mode)
-function renderFaceSwapFrame(srcCanvas, srcPts, tgtCanvas, rawTgtPts) {
+// Shared Face Swap Renderer (supports swapping 1 or many target faces in a single frame)
+function renderFaceSwapFrame(srcCanvas, srcPts, tgtCanvas, tgtFacesList) {
   const w = tgtCanvas.width;
   const h = tgtCanvas.height;
 
   const scaleFactor = Number(scaleSlider.value) / 100;
-  const tgtPts = applyScaleToLandmarks(rawTgtPts, scaleFactor);
-  const triangles = triangulateDelaunay(tgtPts);
-
-  // 1. Warp source triangles onto reusable warpedCanvas
-  ensureCanvasSize(scratch.warped, w, h);
-  const wCtx = scratch.warped.getContext("2d", { willReadFrequently: true });
-  wCtx.setTransform(1, 0, 0, 1, 0, 0);
-  wCtx.globalCompositeOperation = "source-over";
-  wCtx.clearRect(0, 0, w, h);
-
-  for (const [i, j, k] of triangles) {
-    const srcTri = [srcPts[i], srcPts[j], srcPts[k]];
-    const dstTri = [tgtPts[i], tgtPts[j], tgtPts[k]];
-    const matrix = computeAffineMatrix(srcTri, dstTri);
-    if (!matrix) continue;
-
-    const expanded = expandTriangle(dstTri, 0.7);
-    wCtx.save();
-    wCtx.beginPath();
-    wCtx.moveTo(expanded[0].x, expanded[0].y);
-    wCtx.lineTo(expanded[1].x, expanded[1].y);
-    wCtx.lineTo(expanded[2].x, expanded[2].y);
-    wCtx.closePath();
-    wCtx.clip();
-
-    wCtx.setTransform(matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5]);
-    wCtx.drawImage(srcCanvas, 0, 0);
-    wCtx.restore();
-  }
-
-  // 2. Build core & feathered masks
-  const hull = insetPolygon(computeConvexHull(tgtPts), 0.045);
-  const bbox = computeBoundingBox(hull, w, h, 4);
-
-  ensureCanvasSize(scratch.coreMask, w, h);
-  const cmCtx = scratch.coreMask.getContext("2d", { willReadFrequently: true });
-  cmCtx.clearRect(0, 0, w, h);
-  cmCtx.fillStyle = "#ffffff";
-  cmCtx.beginPath();
-  hull.forEach((p, idx) => (idx === 0 ? cmCtx.moveTo(p.x, p.y) : cmCtx.lineTo(p.x, p.y)));
-  cmCtx.closePath();
-  cmCtx.fill();
-
   const featherPx = Number(featherSlider.value);
-  ensureCanvasSize(scratch.featherMask, w, h);
-  const fmCtx = scratch.featherMask.getContext("2d");
-  fmCtx.clearRect(0, 0, w, h);
-  fmCtx.filter = `blur(${featherPx}px)`;
-  fmCtx.drawImage(scratch.coreMask, 0, 0);
-  fmCtx.filter = "none";
-
-  // 3. Match skin tone & lighting inside face bounding box
   const colorStrength = Number(colorMatchSlider.value) / 100;
-  matchSkinTone(scratch.warped, tgtCanvas, scratch.coreMask, bbox, colorStrength);
 
-  // 4. Apply feathered alpha mask
-  wCtx.globalCompositeOperation = "destination-in";
-  wCtx.drawImage(scratch.featherMask, 0, 0);
-  wCtx.globalCompositeOperation = "source-over";
-
-  // 5. Render Before & Result canvases
+  ensureCanvasSize(scratch.warped, w, h);
+  ensureCanvasSize(scratch.coreMask, w, h);
+  ensureCanvasSize(scratch.featherMask, w, h);
   ensureCanvasSize(beforeCanvas, w, h);
-  beforeCanvas.getContext("2d").drawImage(tgtCanvas, 0, 0);
-
   ensureCanvasSize(resultCanvas, w, h);
+
+  beforeCanvas.getContext("2d").drawImage(tgtCanvas, 0, 0);
   const rCtx = resultCanvas.getContext("2d");
   rCtx.drawImage(tgtCanvas, 0, 0);
-  rCtx.drawImage(scratch.warped, 0, 0);
+
+  const wCtx = scratch.warped.getContext("2d", { willReadFrequently: true });
+  const cmCtx = scratch.coreMask.getContext("2d", { willReadFrequently: true });
+  const fmCtx = scratch.featherMask.getContext("2d");
+
+  for (const rawTgtPts of tgtFacesList) {
+    const tgtPts = applyScaleToLandmarks(rawTgtPts, scaleFactor);
+    const triangles = triangulateDelaunay(tgtPts);
+
+    // 1. Warp source triangles onto reusable warpedCanvas
+    wCtx.setTransform(1, 0, 0, 1, 0, 0);
+    wCtx.globalCompositeOperation = "source-over";
+    wCtx.clearRect(0, 0, w, h);
+
+    for (const [i, j, k] of triangles) {
+      const srcTri = [srcPts[i], srcPts[j], srcPts[k]];
+      const dstTri = [tgtPts[i], tgtPts[j], tgtPts[k]];
+      const matrix = computeAffineMatrix(srcTri, dstTri);
+      if (!matrix) continue;
+
+      const expanded = expandTriangle(dstTri, 0.7);
+      wCtx.save();
+      wCtx.beginPath();
+      wCtx.moveTo(expanded[0].x, expanded[0].y);
+      wCtx.lineTo(expanded[1].x, expanded[1].y);
+      wCtx.lineTo(expanded[2].x, expanded[2].y);
+      wCtx.closePath();
+      wCtx.clip();
+
+      wCtx.setTransform(matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5]);
+      wCtx.drawImage(srcCanvas, 0, 0);
+      wCtx.restore();
+    }
+
+    // 2. Build core & feathered masks
+    const hull = insetPolygon(computeConvexHull(tgtPts), 0.045);
+    const bbox = computeBoundingBox(hull, w, h, 4);
+
+    cmCtx.clearRect(0, 0, w, h);
+    cmCtx.fillStyle = "#ffffff";
+    cmCtx.beginPath();
+    hull.forEach((p, idx) => (idx === 0 ? cmCtx.moveTo(p.x, p.y) : cmCtx.lineTo(p.x, p.y)));
+    cmCtx.closePath();
+    cmCtx.fill();
+
+    fmCtx.clearRect(0, 0, w, h);
+    fmCtx.filter = `blur(${featherPx}px)`;
+    fmCtx.drawImage(scratch.coreMask, 0, 0);
+    fmCtx.filter = "none";
+
+    // 3. Match skin tone & lighting inside face bounding box
+    matchSkinTone(scratch.warped, tgtCanvas, scratch.coreMask, bbox, colorStrength);
+
+    // 4. Apply feathered alpha mask and composite onto resultCanvas
+    wCtx.globalCompositeOperation = "destination-in";
+    wCtx.drawImage(scratch.featherMask, 0, 0);
+    wCtx.globalCompositeOperation = "source-over";
+
+    rCtx.drawImage(scratch.warped, 0, 0);
+  }
 
   state.hasResult = true;
   stageEmpty.hidden = true;
@@ -649,11 +658,15 @@ function runFaceSwap() {
   }
 
   const t0 = performance.now();
-  const rawTgtPts = state.target.faces[state.selectedTargetFace] || state.target.faces[0];
-  renderFaceSwapFrame(state.source.canvas, state.source.faces[0], state.target.canvas, rawTgtPts);
+  const tgtFacesList =
+    state.selectedTargetFace === "all"
+      ? state.target.faces
+      : [state.target.faces[state.selectedTargetFace] || state.target.faces[0]];
+
+  renderFaceSwapFrame(state.source.canvas, state.source.faces[0], state.target.canvas, tgtFacesList);
 
   const elapsed = Math.round(performance.now() - t0);
-  stageMessage.textContent = `Swap complete in ${elapsed} ms (${resultCanvas.width}×${resultCanvas.height})`;
+  stageMessage.textContent = `Swapped ${tgtFacesList.length} face${tgtFacesList.length > 1 ? "s" : ""} in ${elapsed} ms (${resultCanvas.width}×${resultCanvas.height})`;
 }
 
 // Real-Time Webcam Mode
@@ -775,8 +788,8 @@ function webcamLoop() {
     }
 
     if (faces.length > 0 && state.source.canvas && state.source.faces.length > 0) {
-      const tgtPts = extractFacePoints(faces[0], vw, vh);
-      renderFaceSwapFrame(state.source.canvas, state.source.faces[0], scratch.videoFrame, tgtPts);
+      const tgtFacesList = faces.map((lm) => extractFacePoints(lm, vw, vh));
+      renderFaceSwapFrame(state.source.canvas, state.source.faces[0], scratch.videoFrame, tgtFacesList);
     } else {
       // Show raw live feed when waiting for source face or no face detected
       ensureCanvasSize(beforeCanvas, vw, vh);
@@ -797,7 +810,7 @@ function webcamLoop() {
       state.fpsFrames = 0;
       state.fpsLastTs = now;
       const hint = state.source.faces.length === 0 ? " • Upload a Source Face to swap" : "";
-      stageMessage.textContent = `Live • ${state.currentFps} FPS (${vw}×${vh})${hint}`;
+      stageMessage.textContent = `Live • ${state.currentFps} FPS • ${faces.length} face${faces.length === 1 ? "" : "s"} (${vw}×${vh})${hint}`;
     }
   }
 
@@ -987,7 +1000,8 @@ swapInputsBtn.addEventListener("click", () => {
 });
 
 targetFaceIndexSelect.addEventListener("change", (e) => {
-  state.selectedTargetFace = Number(e.target.value) || 0;
+  const val = e.target.value;
+  state.selectedTargetFace = val === "all" ? "all" : Number(val) || 0;
   runFaceSwap();
 });
 
