@@ -32,6 +32,7 @@ const targetFaceIndexSelect = document.getElementById("targetFaceIndex");
 const webcamVideo = document.getElementById("webcamVideo");
 const webcamToggleBtn = document.getElementById("webcamToggleBtn");
 const mirrorWebcam = document.getElementById("mirrorWebcam");
+const webcamError = document.getElementById("webcamError");
 
 const swapInputsBtn = document.getElementById("swapInputsBtn");
 const colorMatchSlider = document.getElementById("colorMatchSlider");
@@ -656,18 +657,37 @@ function runFaceSwap() {
 }
 
 // Real-Time Webcam Mode
+async function getCameraStream() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    throw new Error(
+      "Camera API is unavailable in this browser view. Open http://127.0.0.1:8765/ in Chrome/Edge (or on HTTPS via GitHub Pages)."
+    );
+  }
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+      audio: false
+    });
+  } catch (err) {
+    if (err.name === "OverconstrainedError" || err.name === "NotFoundError") {
+      return await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    }
+    throw err;
+  }
+}
+
 async function startWebcam() {
   if (state.webcamRunning) return;
+
+  webcamError.hidden = true;
+  webcamError.textContent = "";
 
   try {
     webcamToggleBtn.disabled = true;
     stageMessage.textContent = "Starting camera and video AI model…";
 
     const [stream, videoLandmarker] = await Promise.all([
-      navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
-        audio: false
-      }),
+      getCameraStream(),
       ensureVideoLandmarker()
     ]);
 
@@ -691,7 +711,15 @@ async function startWebcam() {
   } catch (err) {
     console.error("Webcam error:", err);
     webcamToggleBtn.disabled = false;
-    stageMessage.textContent = `Camera error: ${err.message || "Permission denied or no camera found."}`;
+    const msg =
+      err.name === "NotAllowedError"
+        ? "Camera permission denied. Allow camera access in your browser or open http://127.0.0.1:8765/ in Chrome/Edge."
+        : err.name === "NotReadableError"
+          ? "Camera is already in use by another application."
+          : err.message || "Permission denied or no camera found.";
+    webcamError.textContent = msg;
+    webcamError.hidden = false;
+    stageMessage.textContent = `Camera error: ${msg}`;
   }
 }
 

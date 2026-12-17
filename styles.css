@@ -351,6 +351,17 @@ body {
   cursor: pointer;
 }
 
+.webcam-hint {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: #fca5a5;
+  font-size: 0.78rem;
+  line-height: 1.4;
+}
+
 /* Sliders & Buttons */
 .slider-group {
   margin-bottom: 14px;
